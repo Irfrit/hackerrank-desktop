@@ -1,0 +1,694 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+APP_NAME="hackerrank-desktop"
+APP_VERSION="1.0.0"
+
+SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(dirname "${SCRIPT_PATH}")"
+
+XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-${HOME}/.config}"
+XDG_DATA_HOME="${XDG_DATA_HOME:-${HOME}/.local/share}"
+XDG_STATE_HOME="${XDG_STATE_HOME:-${HOME}/.local/state}"
+
+USER_CONFIG_DIR="${XDG_CONFIG_HOME}/${APP_NAME}"
+USER_CONFIG_FILE="${USER_CONFIG_DIR}/config.env"
+SYSTEM_CONFIG_FILE="/etc/${APP_NAME}/config.env"
+DATA_DIR="${XDG_DATA_HOME}/${APP_NAME}"
+STATE_DIR="${XDG_STATE_HOME}/${APP_NAME}"
+LOG_FILE="${STATE_DIR}/launch.log"
+
+# Detect if we are running directly from a local git checkout vs system install (/usr/bin, /usr/local/bin)
+IS_SYSTEM_INSTALL=0
+case "${SCRIPT_DIR}" in
+    /usr/bin|/usr/local/bin|/bin) IS_SYSTEM_INSTALL=1 ;;
+esac
+
+# Preserve any environment variables passed on the command line so they override config.env
+_CLI_WINEPREFIX="${WINEPREFIX-__UNSET__}"
+_CLI_SETUP_EXE="${SETUP_EXE-__UNSET__}"
+_CLI_SCALE_FACTOR="${SCALE_FACTOR-__UNSET__}"
+_CLI_WINE_DPI="${WINE_DPI-__UNSET__}"
+_CLI_DESKTOP_RES="${DESKTOP_RES-__UNSET__}"
+_CLI_USE_VIRTUAL_DESKTOP="${USE_VIRTUAL_DESKTOP-__UNSET__}"
+
+log()  { printf '[+] %s\n' "$*"; }
+warn() { printf '[!] %s\n' "$*" >&2; }
+err()  { printf '[x] %s\n' "$*" >&2; }
+
+notify_user() {
+    local title="$1"
+    local body="$2"
+    local urgency="${3:-normal}"
+    if command -v notify-send &>/dev/null && [ -n "${DBUS_SESSION_BUS_ADDRESS:-}${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+        notify-send -a "HackerRank Desktop" -u "${urgency}" "${title}" "${body}" 2>/dev/null || true
+    fi
+}
+
+show_error_dialog() {
+    local message="$1"
+    err "${message}"
+    notify_user "HackerRank Desktop" "${message}" "critical"
+    if [ ! -t 0 ] && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+        if command -v zenity &>/dev/null; then
+            zenity --error --title="HackerRank Desktop" --text="${message}" --width=460 2>/dev/null || true
+        elif command -v kdialog &>/dev/null; then
+            kdialog --title "HackerRank Desktop" --error "${message}" 2>/dev/null || true
+        elif command -v yad &>/dev/null; then
+            yad --error --title="HackerRank Desktop" --text="${message}" --width=460 2>/dev/null || true
+        fi
+    fi
+}
+
+usage() {
+    cat <<EOF
+${APP_NAME} ${APP_VERSION} - Linux launcher & Wine runtime for HackerRank Desktop
+
+Usage:
+  ${APP_NAME} [OPTIONS] [hackerranktest://... | hackerrank://...]
+
+Options:
+  --install <path>   Install or update HackerRank using the specified setup .exe
+  --config           Show (and initialize if missing) the user config.env path
+  --winecfg          Open winecfg for the HackerRank Wine prefix
+  --doctor           Check dependencies, display detection, webcam, and MIME setup
+  --reset            Delete the HackerRank Wine prefix so it rebuilds on next run
+  --version          Print version information
+  -h, --help         Show this help message
+
+Environment overrides (take precedence over config.env):
+  SCALE_FACTOR       Electron UI scale factor (e.g. 1.0, 1.25, 1.5, 1.75, 2.0, or auto)
+  WINE_DPI           Wine font DPI (e.g. 96, 120, 144, 192, or auto)
+  DESKTOP_RES        Virtual desktop resolution (e.g. 1920x1080, 2560x1440, or empty for auto)
+  USE_VIRTUAL_DESKTOP  1 = Virtual Desktop container (recommended), 0 = direct window
+  WINEPREFIX         Custom Wine prefix path
+  SETUP_EXE          Path to HackerRank-latest-setup.exe
+
+Config files (loaded in order):
+  1. ${SYSTEM_CONFIG_FILE}
+  2. ${USER_CONFIG_FILE}
+EOF
+}
+
+load_config() {
+    if [ -f "${SYSTEM_CONFIG_FILE}" ]; then
+        # shellcheck disable=SC1090
+        source "${SYSTEM_CONFIG_FILE}"
+    fi
+    if [ "${IS_SYSTEM_INSTALL}" -eq 0 ] && [ -f "${SCRIPT_DIR}/config.env" ]; then
+        # shellcheck disable=SC1091
+        source "${SCRIPT_DIR}/config.env"
+    fi
+    if [ -f "${USER_CONFIG_FILE}" ]; then
+        # shellcheck disable=SC1090
+        source "${USER_CONFIG_FILE}"
+    fi
+
+    # Restore explicit CLI environment overrides
+    [ "${_CLI_WINEPREFIX}" != "__UNSET__" ] && WINEPREFIX="${_CLI_WINEPREFIX}"
+    [ "${_CLI_SETUP_EXE}" != "__UNSET__" ] && SETUP_EXE="${_CLI_SETUP_EXE}"
+    [ "${_CLI_SCALE_FACTOR}" != "__UNSET__" ] && SCALE_FACTOR="${_CLI_SCALE_FACTOR}"
+    [ "${_CLI_WINE_DPI}" != "__UNSET__" ] && WINE_DPI="${_CLI_WINE_DPI}"
+    [ "${_CLI_DESKTOP_RES}" != "__UNSET__" ] && DESKTOP_RES="${_CLI_DESKTOP_RES}"
+    [ "${_CLI_USE_VIRTUAL_DESKTOP}" != "__UNSET__" ] && USE_VIRTUAL_DESKTOP="${_CLI_USE_VIRTUAL_DESKTOP}"
+
+    # Choose default WINEPREFIX:
+    # - Preserve existing repo-local .wine-hackerrank when running directly from a clone
+    # - Otherwise use XDG data directory (~/.local/share/hackerrank-desktop/wine)
+    if [ -z "${WINEPREFIX:-}" ]; then
+        if [ "${IS_SYSTEM_INSTALL}" -eq 0 ] && [ -d "${SCRIPT_DIR}/.wine-hackerrank" ]; then
+            WINEPREFIX="${SCRIPT_DIR}/.wine-hackerrank"
+        else
+            WINEPREFIX="${DATA_DIR}/wine"
+        fi
+    fi
+
+    export WINEPREFIX
+    export WINEARCH=win64
+}
+
+configure_gstreamer() {
+    # Respect user-provided GST_PLUGIN_SYSTEM_PATH if already set
+    if [ -n "${GST_PLUGIN_SYSTEM_PATH:-}" ]; then
+        return
+    fi
+
+    local dirs=(
+        /usr/lib/gstreamer-1.0
+        /usr/lib64/gstreamer-1.0
+        /usr/lib/x86_64-linux-gnu/gstreamer-1.0
+    )
+    local found=()
+    local seen_real=""
+    local d real_d
+    for d in "${dirs[@]}"; do
+        if [ -d "${d}" ]; then
+            real_d="$(readlink -f "${d}")"
+            case ":${seen_real}:" in
+                *":${real_d}:"*) continue ;;
+            esac
+            seen_real="${seen_real}:${real_d}"
+            found+=("${real_d}")
+        fi
+    done
+
+    if [ "${#found[@]}" -gt 0 ]; then
+        local IFS=":"
+        export GST_PLUGIN_SYSTEM_PATH="${found[*]}"
+    fi
+}
+
+configure_display_env() {
+    # Wine's virtual desktop and WebRTC GDI screen capture rely on X11/Xwayland.
+    # On Wayland sessions where DISPLAY wasn't exported into the subshell, try locating Xwayland.
+    if [ -z "${DISPLAY:-}" ] && [ -n "${WAYLAND_DISPLAY:-}" ]; then
+        local sock num
+        for sock in /tmp/.X11-unix/X*; do
+            if [ -S "${sock}" ]; then
+                num="${sock#/tmp/.X11-unix/X}"
+                export DISPLAY=":${num}"
+                break
+            fi
+        done
+    fi
+}
+
+detect_monitor_resolution() {
+    local res=""
+
+    # 1. xrandr: matches the exact coordinate space Wine's winex11.drv sees on BOTH X11 and Xwayland
+    if [ -n "${DISPLAY:-}" ] && command -v xrandr &>/dev/null; then
+        res=$(xrandr --query 2>/dev/null | awk '
+            / connected primary / {
+                for (i=1; i<=NF; i++) {
+                    if ($i ~ /^[0-9]+x[0-9]+\+[0-9]+\+[0-9]+$/) {
+                        split($i, a, "+"); print a[1]; exit
+                    }
+                }
+            }
+            / connected / && !fallback {
+                for (i=1; i<=NF; i++) {
+                    if ($i ~ /^[0-9]+x[0-9]+\+[0-9]+\+[0-9]+$/) {
+                        split($i, a, "+"); fallback = a[1]
+                    }
+                }
+            }
+            END { if (fallback) print fallback }
+        ' || true)
+
+        if [ -z "${res}" ]; then
+            res=$(xrandr --query 2>/dev/null | awk '/\*/ { print $1; exit }' || true)
+        fi
+    fi
+
+    # 2. Hyprland (Wayland)
+    if [ -z "${res}" ] && [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ] && command -v hyprctl &>/dev/null; then
+        res=$(hyprctl monitors 2>/dev/null | awk '
+            /^Monitor / { cur_res = "" }
+            /^[[:space:]]+[0-9]+x[0-9]+@/ {
+                split($1, a, "@"); cur_res = a[1]
+                if (!first) first = cur_res
+            }
+            /focused:[[:space:]]*yes/ && cur_res { print cur_res; found = 1; exit }
+            END { if (!found && first) print first }
+        ' || true)
+    fi
+
+    # 3. Sway (Wayland)
+    if [ -z "${res}" ] && [ -n "${SWAYSOCK:-}" ] && command -v swaymsg &>/dev/null; then
+        res=$(swaymsg -t get_outputs 2>/dev/null | awk '
+            /"current_mode"/ { in_mode = 1 }
+            in_mode && /"width"/  { gsub(/[^0-9]/, "", $2); w = $2 }
+            in_mode && /"height"/ { gsub(/[^0-9]/, "", $2); h = $2; if (w && h) { print w "x" h; exit } }
+        ' || true)
+    fi
+
+    # 4. KDE Plasma Wayland (kscreen-doctor)
+    if [ -z "${res}" ] && command -v kscreen-doctor &>/dev/null; then
+        res=$(kscreen-doctor -o 2>/dev/null | sed -E 's/\x1b\[[0-9;]*m//g' | awk '
+            /[0-9]+x[0-9]+@[0-9]+(\.[0-9]+)?\*/ {
+                for (i=1; i<=NF; i++) {
+                    if ($i ~ /^[0-9]+x[0-9]+@/) {
+                        split($i, a, "@"); print a[1]; exit
+                    }
+                }
+            }
+        ' || true)
+    fi
+
+    # 5. Generic wlroots compositors (Niri, River, Labwc, etc.)
+    if [ -z "${res}" ] && command -v wlr-randr &>/dev/null; then
+        res=$(wlr-randr 2>/dev/null | awk '/current/ { print $1; exit }' || true)
+    fi
+
+    # 6. GNOME Wayland (Mutter DisplayConfig over D-Bus)
+    if [ -z "${res}" ] && command -v gdbus &>/dev/null; then
+        res=$(gdbus call --session \
+            --dest org.gnome.Mutter.DisplayConfig \
+            --object-path /org/gnome/Mutter/DisplayConfig \
+            --method org.gnome.Mutter.DisplayConfig.GetCurrentState 2>/dev/null | \
+            grep -oE "'[0-9]+x[0-9]+@[0-9.]+'" | head -n 1 | tr -d "'" | cut -d'@' -f1 || true)
+    fi
+
+    # 7. Linux kernel DRM sysfs fallback
+    if [ -z "${res}" ]; then
+        local status_file mode_file
+        for status_file in /sys/class/drm/card*-*/status; do
+            [ -r "${status_file}" ] || continue
+            if [ "$(cat "${status_file}" 2>/dev/null || true)" = "connected" ]; then
+                mode_file="${status_file%/status}/modes"
+                if [ -r "${mode_file}" ]; then
+                    res="$(head -n 1 "${mode_file}" 2>/dev/null | grep -oE '^[0-9]+x[0-9]+' || true)"
+                    [ -n "${res}" ] && break
+                fi
+            fi
+        done
+    fi
+
+    # Validate WxH format
+    if [[ ! "${res}" =~ ^[0-9]+x[0-9]+$ ]]; then
+        res="1920x1080"
+    fi
+
+    printf '%s\n' "${res}"
+}
+
+resolve_display_settings() {
+    if [ -z "${DESKTOP_RES:-}" ] || [ "${DESKTOP_RES}" = "auto" ]; then
+        DESKTOP_RES="$(detect_monitor_resolution)"
+    fi
+
+    local height="${DESKTOP_RES#*x}"
+    if ! [[ "${height}" =~ ^[0-9]+$ ]]; then
+        height=1080
+    fi
+
+    if [ -z "${SCALE_FACTOR:-}" ] || [ "${SCALE_FACTOR}" = "auto" ]; then
+        if [ "${height}" -ge 2000 ]; then
+            SCALE_FACTOR="2.0"
+        elif [ "${height}" -ge 1300 ]; then
+            SCALE_FACTOR="1.5"
+        else
+            SCALE_FACTOR="1.0"
+        fi
+    fi
+
+    if [ -z "${WINE_DPI:-}" ] || [ "${WINE_DPI}" = "auto" ]; then
+        WINE_DPI="$(awk -v s="${SCALE_FACTOR}" 'BEGIN { printf "%d", (96 * s) + 0.5 }')"
+    fi
+
+    USE_VIRTUAL_DESKTOP="${USE_VIRTUAL_DESKTOP:-1}"
+}
+
+find_hackerrank_exe() {
+    local found=""
+    if [ -d "${WINEPREFIX}/drive_c" ]; then
+        found="$(find "${WINEPREFIX}/drive_c" -maxdepth 7 -iname "HackerRank.exe" 2>/dev/null | head -n 1 || true)"
+    fi
+    if [ -n "${found}" ]; then
+        printf '%s\n' "${found}"
+        return 0
+    fi
+    return 1
+}
+
+find_setup_exe() {
+    local explicit="${1:-${SETUP_EXE:-}}"
+    if [ -n "${explicit}" ] && [ -f "${explicit}" ]; then
+        printf '%s\n' "${explicit}"
+        return 0
+    fi
+
+    local download_dir=""
+    if command -v xdg-user-dir &>/dev/null; then
+        download_dir="$(xdg-user-dir DOWNLOAD 2>/dev/null || true)"
+    fi
+
+    local search_dirs=("${DATA_DIR}")
+    [ -n "${download_dir}" ] && search_dirs+=("${download_dir}")
+    [ "${download_dir}" != "${HOME}/Downloads" ] && search_dirs+=("${HOME}/Downloads")
+    [ "${IS_SYSTEM_INSTALL}" -eq 0 ] && search_dirs+=("${SCRIPT_DIR}")
+
+    local dir candidate
+    for dir in "${search_dirs[@]}"; do
+        [ -d "${dir}" ] || continue
+        candidate="$(find "${dir}" -maxdepth 1 -type f -iname "HackerRank*setup*.exe" 2>/dev/null | head -n 1 || true)"
+        if [ -n "${candidate}" ]; then
+            printf '%s\n' "${candidate}"
+            return 0
+        fi
+    done
+
+    return 1
+}
+
+prompt_for_setup_exe() {
+    local start_dir="${HOME}/Downloads"
+    if command -v xdg-user-dir &>/dev/null; then
+        local dl
+        dl="$(xdg-user-dir DOWNLOAD 2>/dev/null || true)"
+        [ -n "${dl}" ] && [ -d "${dl}" ] && start_dir="${dl}"
+    fi
+
+    if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+        if command -v zenity &>/dev/null; then
+            zenity --file-selection \
+                --title="Select HackerRank-latest-setup.exe (download from your HackerRank test invite)" \
+                --filename="${start_dir}/" \
+                --file-filter="Windows Installer (*.exe) | *.exe *.EXE" 2>/dev/null || true
+            return
+        elif command -v kdialog &>/dev/null; then
+            kdialog --getopenfilename "${start_dir}" "*.exe *.EXE | Windows Installer" \
+                --title "Select HackerRank-latest-setup.exe" 2>/dev/null || true
+            return
+        elif command -v yad &>/dev/null; then
+            yad --file \
+                --title="Select HackerRank-latest-setup.exe" \
+                --filename="${start_dir}/" \
+                --file-filter="Windows Installer (*.exe) | *.exe *.EXE" 2>/dev/null || true
+            return
+        fi
+    fi
+}
+
+apply_wine_registry() {
+    local stamp_file="${WINEPREFIX}/.hackerrank-reg-stamp"
+    local expected_stamp="v2:dpi=${WINE_DPI}"
+
+    if [ -f "${stamp_file}" ] && [ "$(cat "${stamp_file}" 2>/dev/null || true)" = "${expected_stamp}" ]; then
+        return 0
+    fi
+
+    local dpi_hex
+    dpi_hex="$(printf '%08x' "${WINE_DPI}")"
+
+    local reg_file
+    reg_file="$(mktemp --tmpdir hackerrank-reg-XXXXXX.reg)"
+
+    cat > "${reg_file}" <<EOF
+Windows Registry Editor Version 5.00
+
+[HKEY_CURRENT_USER\Control Panel\Desktop]
+"LogPixels"=dword:${dpi_hex}
+"FontSmoothing"="2"
+"FontSmoothingType"=dword:00000002
+"FontSmoothingOrientation"=dword:00000001
+
+[HKEY_CURRENT_USER\Software\Wine\Direct3D]
+"CSMT"=dword:00000001
+"StrictDrawOrdering"="disabled"
+
+[HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\PushNotifications]
+"ToastEnabled"=dword:00000000
+
+[HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings]
+"NOC_GLOBAL_SETTING_TOASTS_ENABLED"=dword:00000000
+"NOC_GLOBAL_SETTING_ALLOW_TOASTS_ABOVE_LOCK"=dword:00000000
+"NOC_GLOBAL_SETTING_ALLOW_NOTIFICATION_SOUND"=dword:00000000
+
+[HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced]
+"EnableBalloonTips"=dword:00000000
+EOF
+
+    log "Applying Wine DPI (${WINE_DPI}), ClearType, Direct3D, and Do-Not-Disturb registry settings..."
+    local status=0
+    wine regedit /S "${reg_file}" &>/dev/null || status=$?
+    rm -f "${reg_file}"
+    if [ "${status}" -eq 0 ]; then
+        printf '%s\n' "${expected_stamp}" > "${stamp_file}"
+    fi
+}
+
+ensure_mime_handlers() {
+    if ! command -v xdg-mime &>/dev/null; then
+        return 0
+    fi
+
+    local desktop_id=""
+    if [ -f "/usr/share/applications/${APP_NAME}.desktop" ] || [ -f "${XDG_DATA_HOME}/applications/${APP_NAME}.desktop" ]; then
+        desktop_id="${APP_NAME}.desktop"
+    elif [ -f "${XDG_DATA_HOME}/applications/hackerrank.desktop" ]; then
+        desktop_id="hackerrank.desktop"
+    fi
+
+    [ -n "${desktop_id}" ] || return 0
+
+    local scheme current
+    for scheme in x-scheme-handler/hackerranktest x-scheme-handler/hackerrank; do
+        current="$(xdg-mime query default "${scheme}" 2>/dev/null || true)"
+        if [ -z "${current}" ]; then
+            xdg-mime default "${desktop_id}" "${scheme}" 2>/dev/null || true
+        fi
+    done
+}
+
+install_hackerrank() {
+    local setup_exe="$1"
+
+    mkdir -p "${WINEPREFIX}"
+
+    if [ ! -f "${WINEPREFIX}/system.reg" ]; then
+        log "Initializing 64-bit Wine prefix at ${WINEPREFIX}..."
+        notify_user "HackerRank Desktop" "First-time setup started. Initializing Wine prefix and runtimes — this may take a couple of minutes."
+        wineboot --init
+        command -v wineserver &>/dev/null && wineserver -w || true
+
+        log "Setting Windows version to Windows 10..."
+        winecfg /v win10 || true
+        command -v wineserver &>/dev/null && wineserver -w || true
+
+        if command -v winetricks &>/dev/null; then
+            log "Installing Visual C++ 2015-2022, corefonts, and d3dcompiler_47 via winetricks..."
+            winetricks -q vcrun2022 || true
+            winetricks -q corefonts || true
+            winetricks -q d3dcompiler_47 || true
+        else
+            warn "winetricks not found; skipping VC++ / corefonts installation."
+        fi
+    fi
+
+    log "Running HackerRank installer: ${setup_exe}"
+    wine "${setup_exe}"
+    command -v wineserver &>/dev/null && wineserver -w || true
+}
+
+run_doctor() {
+    load_config
+    configure_gstreamer
+    configure_display_env
+    resolve_display_settings
+
+    echo "=== ${APP_NAME} ${APP_VERSION} diagnostics ==="
+    echo "Desktop:          ${XDG_CURRENT_DESKTOP:-unknown} (session=${XDG_SESSION_TYPE:-unknown})"
+    echo "Wayland / X11:    WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-unset} | DISPLAY=${DISPLAY:-unset}"
+    echo "Wine:             $(command -v wine &>/dev/null && wine --version || echo 'MISSING')"
+    echo "Winetricks:       $(command -v winetricks &>/dev/null && winetricks --version 2>/dev/null || echo 'MISSING')"
+    echo "GStreamer path:   ${GST_PLUGIN_SYSTEM_PATH:-auto (system default)}"
+    echo "Wine prefix:      ${WINEPREFIX} ($([ -d "${WINEPREFIX}" ] && echo 'exists' || echo 'not initialized'))"
+    echo "HackerRank.exe:   $(find_hackerrank_exe || echo 'not installed yet')"
+    echo "Setup installer:  $(find_setup_exe || echo 'not found')"
+    echo "User config:      ${USER_CONFIG_FILE} ($([ -f "${USER_CONFIG_FILE}" ] && echo 'exists' || echo 'not created'))"
+    echo "Display settings: DESKTOP_RES=${DESKTOP_RES}, SCALE_FACTOR=${SCALE_FACTOR}, WINE_DPI=${WINE_DPI}, USE_VIRTUAL_DESKTOP=${USE_VIRTUAL_DESKTOP}"
+    if command -v xdg-mime &>/dev/null; then
+        local m1 m2
+        m1="$(xdg-mime query default x-scheme-handler/hackerranktest 2>/dev/null || true)"
+        m2="$(xdg-mime query default x-scheme-handler/hackerrank 2>/dev/null || true)"
+        echo "MIME hackerranktest:// -> ${m1:-unset}"
+        echo "MIME hackerrank://     -> ${m2:-unset}"
+    fi
+    if ls /dev/video* &>/dev/null; then
+        echo "Video devices:    $(ls /dev/video* | tr '\n' ' ')"
+    else
+        echo "Video devices:    none detected"
+    fi
+}
+
+# --- Parse CLI flags ---
+ACTION="run"
+EXPLICIT_INSTALLER=""
+PASSTHROUGH_ARGS=()
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --version)
+            echo "${APP_NAME} ${APP_VERSION}"
+            exit 0
+            ;;
+        --doctor)
+            run_doctor
+            exit 0
+            ;;
+        --config)
+            ACTION="config"
+            shift
+            ;;
+        --winecfg)
+            ACTION="winecfg"
+            shift
+            ;;
+        --reset)
+            ACTION="reset"
+            shift
+            ;;
+        --install)
+            if [ "$#" -lt 2 ]; then
+                err "--install requires a path to HackerRank-latest-setup.exe"
+                exit 1
+            fi
+            ACTION="install"
+            EXPLICIT_INSTALLER="$2"
+            shift 2
+            ;;
+        --)
+            shift
+            PASSTHROUGH_ARGS+=("$@")
+            break
+            ;;
+        *)
+            PASSTHROUGH_ARGS+=("$1")
+            shift
+            ;;
+    esac
+done
+
+load_config
+
+case "${ACTION}" in
+    config)
+        mkdir -p "${USER_CONFIG_DIR}"
+        if [ ! -f "${USER_CONFIG_FILE}" ]; then
+            if [ -f "${SYSTEM_CONFIG_FILE}" ]; then
+                cp "${SYSTEM_CONFIG_FILE}" "${USER_CONFIG_FILE}"
+            elif [ -f "${SCRIPT_DIR}/config.env" ]; then
+                cp "${SCRIPT_DIR}/config.env" "${USER_CONFIG_FILE}"
+            else
+                cat > "${USER_CONFIG_FILE}" <<'EOF'
+# HackerRank Desktop Environment Configuration
+# Leave values empty or "auto" for automatic detection per monitor/DE.
+SCALE_FACTOR=auto
+WINE_DPI=auto
+DESKTOP_RES=auto
+USE_VIRTUAL_DESKTOP=1
+EOF
+            fi
+            log "Created user config at ${USER_CONFIG_FILE}"
+        else
+            log "User config exists at ${USER_CONFIG_FILE}"
+        fi
+        if [ -t 1 ] && [ -n "${EDITOR:-}" ] && command -v "${EDITOR}" &>/dev/null; then
+            exec "${EDITOR}" "${USER_CONFIG_FILE}"
+        else
+            echo "${USER_CONFIG_FILE}"
+            exit 0
+        fi
+        ;;
+    winecfg)
+        if ! command -v wine &>/dev/null; then
+            err "Wine is not installed."
+            exit 1
+        fi
+        configure_display_env
+        exec winecfg
+        ;;
+    reset)
+        if [ ! -d "${WINEPREFIX}" ]; then
+            log "Wine prefix does not exist (${WINEPREFIX}); nothing to reset."
+            exit 0
+        fi
+        read -r -p "Remove Wine prefix at '${WINEPREFIX}'? [y/N] " reply
+        case "${reply}" in
+            [yY]|[yY][eE][sS])
+                rm -rf "${WINEPREFIX}"
+                log "Removed ${WINEPREFIX}. Run ${APP_NAME} to rebuild."
+                ;;
+            *)
+                log "Aborted."
+                ;;
+        esac
+        exit 0
+        ;;
+esac
+
+# When launched from a .desktop launcher or browser (no TTY), log to state dir for troubleshooting
+if [ ! -t 1 ]; then
+    mkdir -p "${STATE_DIR}"
+    exec >>"${LOG_FILE}" 2>&1
+    printf '\n=== %s Launch %s ===\n' "${APP_NAME}" "$(date -Iseconds)"
+fi
+
+if ! command -v wine &>/dev/null; then
+    show_error_dialog "Wine is not installed. Please install wine (or wine-staging) and winetricks first."
+    exit 1
+fi
+
+configure_gstreamer
+configure_display_env
+ensure_mime_handlers
+
+export vblank_mode=0
+export __GL_SYNC_TO_VBLANK=0
+export STAGING_SHARED_MEMORY=1
+export WINEESYNC=1
+export WINEFSYNC=1
+export PULSE_LATENCY_MSEC=30
+
+HACKERRANK_EXE="$(find_hackerrank_exe || true)"
+
+if [ "${ACTION}" = "install" ] || [ -z "${HACKERRANK_EXE}" ]; then
+    SETUP_EXE_FOUND="$(find_setup_exe "${EXPLICIT_INSTALLER}" || true)"
+
+    if [ -z "${SETUP_EXE_FOUND}" ]; then
+        SETUP_EXE_FOUND="$(prompt_for_setup_exe || true)"
+    fi
+
+    if [ -z "${SETUP_EXE_FOUND}" ] || [ ! -f "${SETUP_EXE_FOUND}" ]; then
+        show_error_dialog "HackerRank installer (HackerRank-latest-setup.exe) not found.
+
+Download the Windows installer from your HackerRank test invitation link, save it to your Downloads folder, and launch HackerRank Desktop again (or run: ${APP_NAME} --install /path/to/HackerRank-latest-setup.exe)."
+        exit 1
+    fi
+
+    install_hackerrank "${SETUP_EXE_FOUND}"
+    HACKERRANK_EXE="$(find_hackerrank_exe || true)"
+
+    if [ "${ACTION}" = "install" ] && [ "${#PASSTHROUGH_ARGS[@]}" -eq 0 ]; then
+        log "Installation complete."
+        exit 0
+    fi
+fi
+
+if [ -z "${HACKERRANK_EXE}" ]; then
+    show_error_dialog "HackerRank.exe was not found in ${WINEPREFIX}/drive_c after running the installer."
+    exit 1
+fi
+
+resolve_display_settings
+apply_wine_registry
+
+# Safe, stable Electron flags (prevents Chromium sandbox crash & Xwayland full-screen white screen)
+ELECTRON_FLAGS=(
+    --no-sandbox
+    --disable-gpu
+    --disable-gpu-sandbox
+    --disable-gpu-compositing
+    --disable-direct-composition
+    --disable-features=CalculateNativeWinOcclusion
+    --force-device-scale-factor="${SCALE_FACTOR}"
+    --high-dpi-support=1
+)
+
+if [ "${USE_VIRTUAL_DESKTOP}" = "1" ]; then
+    log "Starting HackerRank Desktop in Virtual Desktop (${DESKTOP_RES}, ${SCALE_FACTOR}x scale, ${WINE_DPI} DPI)..."
+    exec wine explorer "/desktop=HackerRank,${DESKTOP_RES}" "${HACKERRANK_EXE}" \
+        "${ELECTRON_FLAGS[@]}" \
+        "${PASSTHROUGH_ARGS[@]}"
+else
+    log "Starting HackerRank Desktop in Direct Window Mode (${SCALE_FACTOR}x scale, ${WINE_DPI} DPI)..."
+    exec wine "${HACKERRANK_EXE}" \
+        "${ELECTRON_FLAGS[@]}" \
+        "${PASSTHROUGH_ARGS[@]}"
+fi

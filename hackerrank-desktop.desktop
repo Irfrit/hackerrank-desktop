@@ -1,0 +1,13 @@
+[Desktop Entry]
+Name=HackerRank Desktop
+GenericName=Assessment Environment
+Comment=HackerRank Desktop Assessment Software (Wine)
+Exec=hackerrank-desktop %u
+Icon=hackerrank-desktop
+Terminal=false
+Type=Application
+Categories=Development;
+Keywords=HackerRank;Assessment;Proctoring;Coding;Interview;
+StartupNotify=true
+StartupWMClass=explorer.exe
+MimeType=x-scheme-handler/hackerranktest;x-scheme-handler/hackerrank;
