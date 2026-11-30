@@ -1,5 +1,12 @@
 # HackerRank Desktop for Linux (Wine)
 
+> [!WARNING]
+> **TEMPORARY WORKAROUND — THIS REPOSITORY WILL BE PURGED**
+>
+> **This repository (and the `hackerrank-desktop` AUR package) will be permanently deleted as soon as HackerRank releases an official native Linux desktop app.**
+>
+> This project exists solely because HackerRank currently ships Desktop App Mode only for Windows and macOS. The moment an official native Linux build is available, this repo will be purged.
+
 A Linux launcher and isolated Wine runtime environment for running **HackerRank Desktop Assessment Software** across **all Linux desktop environments and window managers** (GNOME, KDE Plasma, Hyprland, Sway, XFCE, Cinnamon, MATE, LXQt, i3, COSMIC, Niri, etc.) on both **Wayland** and **X11**.
 
 > Based on initial Wine launcher work by [mohit-79/hackerrank-for-linux](https://github.com/mohit-79/hackerrank-for-linux), extended for universal DE/WM support, XDG compliance, proctoring notification checks, and Arch Linux (AUR) packaging.
